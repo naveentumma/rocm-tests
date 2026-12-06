@@ -5,19 +5,18 @@
 
 from __future__ import annotations
 
-import importlib
-
 from tests.common.profiler import gpu_idle
 from tests.common.profiler.verdict import INCONCLUSIVE, PASS, Verdict, conclude
-from tests.e2e.profiler._constants import KNOWN_DEFECTS, LEFTOVER_WAIT_S
+from tests.e2e.profiler._constants import LEFTOVER_WAIT_S
 from tests.e2e.profiler._context import CaseContext
+from tests.e2e.profiler._subarea import case_module, known_defects
 
 
 def run_case(ctx: CaseContext) -> None:
     """Case verdict, then the GPU-process checks: a PASS whose own processes still held the GPU after the test is
-    INCONCLUSIVE (the PASS may hide a hang); other new GPU processes on the node are recorded as evidence."""
-    module = importlib.import_module(f"tests.e2e.profiler.{ctx.case.module}")
-    v: Verdict = module.run(ctx)
+    INCONCLUSIVE (the PASS may hide a hang); other new GPU processes on the node are recorded as evidence. A sub-area's
+    case module comes from the sub-area's package and its findings may also use the sub-area's known defects."""
+    v: Verdict = case_module(ctx.case, ctx.subarea).run(ctx)
     v.evidence["idle_check"] = ctx.idle_before.get("idle_check", "")
     if ctx.idle_before.get("pids"):
         v.evidence["gpu_processes_at_start"] = ctx.idle_before["pids"]
@@ -33,4 +32,4 @@ def run_case(ctx: CaseContext) -> None:
                 reported=v.reported,
                 evidence=v.evidence,
             )
-    conclude(v, KNOWN_DEFECTS)
+    conclude(v, known_defects(ctx.subarea))

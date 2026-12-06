@@ -1,7 +1,12 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""What a profiler case gets: the node helper, a fresh work directory, staged sources, built programs."""
+"""What a profiler case gets: the node helper, a fresh work directory, staged sources, built programs.
+
+Node paths: ``work`` (fresh per case), ``src`` (the area's ``src/``: programs' sources and node-side Python tools),
+``staged[<dir>]`` (a sub-area's directories listed in ``SubArea.stage``), ``binaries[<program>]`` (the case's built
+programs, required and optional), ``build_dir`` (the shared build directory, when the case has programs).
+"""
 
 from __future__ import annotations
 
@@ -10,10 +15,14 @@ from dataclasses import dataclass, field
 import logging
 import os
 import posixpath
+from typing import TYPE_CHECKING
 
 from tests.common.profiler.command import join
 from tests.common.profiler.node import ProfilerNode, RunResult
 from tests.e2e.profiler._constants import KEEP_OUTPUTS_ENV, ProfilerCase
+
+if TYPE_CHECKING:
+    from tests.e2e.profiler._subarea import SubArea
 
 logger = logging.getLogger("rocm.test")
 
@@ -30,7 +39,11 @@ class CaseContext:
     torch_python: str | None = None
     hw_loader: Callable[[], dict] | None = None
     idle_before: dict = field(default_factory=dict)
+    subarea: SubArea | None = None
+    staged: dict[str, str] = field(default_factory=dict)
+    build_dir: str | None = None
     _hw: dict | None = field(default=None, repr=False)
+    _skipped: dict[str, str] | None = field(default=None, repr=False)
 
     @property
     def rocprofv3(self) -> str:
@@ -38,6 +51,32 @@ class CaseContext:
 
     def path(self, *parts: str) -> str:
         return posixpath.join(self.work, *parts)
+
+    def staged_path(self, stage: str, *parts: str) -> str:
+        """Node path inside a staged sub-area directory (``SubArea.stage``)."""
+        if stage not in self.staged:
+            raise KeyError(f"{stage!r} is not staged (SubArea.stage = {tuple(self.staged)})")
+        return posixpath.join(self.staged[stage], *parts)
+
+    def program_skip_reason(self, program: str) -> str:
+        """Why the shared build left *program* out (its skipped_programs.txt line), or why it is missing otherwise."""
+        if self._skipped is None:
+            self._skipped = {}
+            if self.build_dir:
+                r = self.node.sh(f"cat {join([posixpath.join(self.build_dir, 'skipped_programs.txt')])}")
+                for line in (r.stdout if r.ok else "").splitlines():
+                    name, sep, reason = line.partition(": ")
+                    if sep:
+                        self._skipped[name.strip()] = reason.strip()
+        if program in self._skipped:
+            return f"{program} not built: {self._skipped[program]}"
+        if program in self.binaries:
+            return ""
+        return f"{program} not built (its compilation failed or the case does not list it; see the build log)"
+
+    def optional_program(self, program: str) -> str | None:
+        """Node path of an optional program (``case.optional``), or None when this build has none."""
+        return self.binaries.get(program)
 
     def facts(self) -> dict:
         return self.node.facts()
@@ -66,10 +105,13 @@ class CaseContext:
             q = join(paths)
             self.node.sh(f"chmod -R u+rwX {q} 2>/dev/null; rm -rf {q}")
 
-    def tool(self, script: str, *args: str, timeout: float = 600.0, label: str | None = None) -> str:
-        """Output of a node-side analysis script of src/ (python3 <src>/<script> args...), stripped."""
+    def tool(
+        self, script: str, *args: str, timeout: float = 600.0, label: str | None = None, base: str | None = None
+    ) -> str:
+        """Output of a node-side Python script (python3 <base>/<script> args...), stripped; *base* defaults to src/
+        (a sub-area passes ``ctx.staged["<dir>"]`` for its own scripts)."""
         rr = self.run(
-            [self.node.python, f"{self.src}/{script}", *args],
+            [self.node.python, f"{base or self.src}/{script}", *args],
             cwd=self.work,
             timeout=timeout,
             no_core=False,

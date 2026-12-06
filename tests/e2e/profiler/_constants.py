@@ -14,6 +14,7 @@ import os
 
 SRC_DIR = "tests/e2e/profiler/src"
 BUILD_SUBDIR = "profiler"
+BUILD_SENTINEL = "cu_mask_check"  # one program every build has; the build cache and partial-build check look for it
 KEEP_OUTPUTS_ENV = "ROCM_TEST_PROFILER_KEEP_OUTPUTS"
 REPEATS_ENV = "ROCM_TEST_PROFILER_REPEATS"
 # controller variables forwarded to the node (output pruning, harness checks of the clock-gap logic, ignored monitors)
