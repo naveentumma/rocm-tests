@@ -13,15 +13,26 @@ import pytest
 from tests.common.profiler.node import RunResult
 from tests.e2e.profiler import (
     _case_att_buffer_full as att,
+    _case_att_consecutive_multi_gpu as att302,
+    _case_att_gpu_index_visible as att304,
+    _case_att_kernel_selection as att303,
+    _case_att_target_cu as att305,
     _case_attach_getenv_thread as getenv,
     _case_attach_new_queues as queues,
     _case_attach_sync_output_exit as sync_exit,
     _case_avail_sq_waves_description as sqw,
+    _case_concurrent_counter_sessions as ccs,
     _case_fork_child_buffer_file as fork,
+    _case_fork_during_signal_flush as ffl,
     _case_kineto_suspend_clock_gap as gap,
+    _case_module_unload_wait as unload,
+    _case_pmc_perfetto_scaling as pfs,
+    _case_pmc_rows_large_solver as solver,
     _case_proton_late_import_exit as pexit,
     _case_proton_late_import_trace as ptrace,
     _case_roc_global_cu_mask as cumask,
+    _case_spi_csn_wave_streams as spi,
+    _case_spm_interval_output as spm,
     _case_thread_launch_selected_regions as regions,
     _case_tmp_dir_unwritable as tmpdir,
 )
@@ -416,3 +427,177 @@ def test_375_tree_nosync_known_on_gfx1151_only_with_the_signature():
     (f,) = sync_exit.judge(cfg, {"single_sync": [_r375(done="1/1")]}, "gfx1151")
     assert f.check == "fails_without_the_trigger"
     assert f.known is None
+
+
+# ------------------------------------------------------------------ step B cases
+
+
+def test_301_order_failures_and_known():
+    w = 1216
+    ok = dict(total=4000 * w, exact=4000, loud_user=0, loud_sys=0, ru=0)
+    assert ccs.order_failures("pmc1", 1, ok, w) == []
+    bad = ccs.order_failures("pmc1", 1, dict(ok, total=1216, exact=12), w)
+    assert bad == ["pmc1_r1:session_total_1216", "pmc1_r1:user_exact_12"]
+    assert all(ccs.known_key(b) == "concurrent_counter_sessions" for b in bad)
+    assert ccs.order_failures("pmc1", 1, dict(ok, total=1216, loud_sys=1), w) == []  # the conflict was reported
+    two = ccs.order_failures("two_sessions", 2, dict(total=4000 * w, total2=0), w)
+    assert two == ["two_sessions_r2:second_0"]
+    assert ccs.known_key(two[0]) is None
+    assert ccs.known_key("pmc2_r1:user_rc_1") is None
+    assert ccs.order_failures("pmc_first", 1, dict(ok, total=1000000, exact=39900), w) == []
+    pl = "perf_level gpu=0 level=auto gfx_target_version=110501 kfd_profiler=none perf_level_needed=1"
+    assert ccs.precondition(True, 0, 4000 * w, pl)[0] == "precondition"
+    assert ccs.precondition(True, 0, 4000 * w, pl.replace("level=auto", "level=profile_standard"))[0] == "new"
+    assert ccs.precondition(False, 0, 4000 * w, pl)[0] == "new"
+    assert ccs.precondition(True, 3000 * w, 4000 * w, pl)[0] == "new"  # not near zero: the session does not work
+
+
+def test_302_summary():
+    assert att302.summary(0, "DONE\n", []) == att302.CLEAN
+    s = att302.summary(135, "Bus error\n", ["[1.0] amdgpu: GPU reset begin!", "[1.1] unrelated"])
+    assert s == "rc=135 done=0 sigbus=1 reset_lines=1"
+
+
+def test_303_reported():
+    assert att303.reported(1, "E1205 rocprofv3: invalid regular expression 'alpha_kernel('", "regex|regular expression")
+    assert not att303.reported(134, "E1205 invalid regex", "regex")  # an abort is not a report
+    assert not att303.reported(0, "terminate called: regex_error", "regex")
+    assert not att303.reported(0, "all good", "range|iteration")
+
+
+def test_304_plan():
+    p = att304.plan(8)
+    assert p == [
+        ("single", "7", 0, 7, 1),
+        ("single", "7", 0, 0, 0),
+        ("pair", "7,6", 1, 6, 1),
+        ("pair", "7,6", 1, 7, 0),
+        ("pair", "7,6", 1, 1, 0),
+    ]
+    p3 = att304.plan(3)  # V=2 and W would be 1 (the HIP device index): W=0 so index 1 is checked on its own
+    assert ("pair", "2,0", 1, 0, 1) in p3
+    assert ("pair", "2,0", 1, 1, 0) in p3
+    assert att304.plan(2) == [
+        ("single", "1", 0, 1, 1),
+        ("single", "1", 0, 0, 0),
+        ("pair", "1,0", 1, 0, 1),
+        ("pair", "1,0", 1, 1, 0),
+    ]
+
+
+def test_305_forced_mask_and_absent():
+    mask, cus = att305.forced_mask(2, 4, {0})  # XCC 0 SE 0 has no CU slot 0
+    assert mask == (1 << 1) | (1 << 4)
+    assert cus == [0 + 2 * 1, 1]
+    assert att305.absent_state("W rocprofv3: target CU 16 is invalid", "0") == "reported"
+    assert att305.absent_state("all quiet", "0") == "silent_empty"
+    assert att305.absent_state("all quiet", "17") == "traced"
+
+
+def test_306_checks():
+    assert pfs.growth(10.0, 40.0) == 4.0
+    assert pfs.checks_scaling(4.0, "5002000") == ["file_growth_4.0x", "counter_samples_5002000"]
+    assert pfs.checks_scaling(2.0, "-") == []
+    bad = pfs.checks_convert("5002000", "1216000", 1216, "12", 0)
+    assert bad == [
+        "convert_counter_samples_5002000",
+        "convert_values_are_whole_run_totals(1216000>1216)",
+        "convert_lost_packets_silently(12)",
+    ]
+    assert pfs.checks_convert("1000", "1216", 1216, "0", 0) == []
+    assert pfs.checks_convert("1000", "1216", 1216, "3", 2) == ["convert_lost_packets(3)"]
+
+
+def test_307_known_only_for_spi_csn_wave():
+    assert spi.known_key(["SPI_CSN_WAVE"]) == "wavefront_metric_one_pipe"
+    assert spi.known_key(["SPI_CS0_WAVE", "SPI_CS1_WAVE"]) is None
+
+
+def test_308_run_checks():
+    good = "SOLVER n_lu=1000 info=0,0 resid=1e-14"
+    assert solver.run_checks(1, 0, good, "dispatches=500 with_counter_rows=500 missing=0") == ([], "")
+    assert solver.run_checks(1, 0, good, "dispatches=500 with_counter_rows=374 missing=126") == (
+        [],
+        "run1_rows_missing_126_of_500",
+    )
+    assert solver.run_checks(2, 0, good.replace("0,0", "0,3"), "dispatches=5 missing=0")[0] == ["run2_info_0,3"]
+    assert solver.run_checks(1, 0, good, "dispatches=0 missing=0")[0] == ["run1_no_dispatches_in_the_trace"]
+    assert solver.run_checks(1, 139, "", "")[0] == ["run1_exit_139"]
+    assert solver.lu_size(0, 1.0) == 61000
+    assert solver.lu_size(16 << 30, 1.0) == 25000
+    assert solver.scaled(20000, 2000, 0.3333, solver.work_scale(32)) < 20000
+
+
+def test_309_judges():
+    assert spm.judge_bounds("no_interval", 134, "", 0, 0, "interval", "spm_options") == [
+        ("no_interval_aborts_rc134", "spm_options")
+    ]
+    assert spm.judge_bounds("no_interval", 2, "error: interval required", 0, 0, "interval|usage", "spm_options") == []
+    assert spm.judge_bounds("no_interval", 2, "nothing", 0, 0, "interval", "x") == [
+        ("no_interval_rc2_without_message", "")
+    ]
+    assert spm.judge_bounds("interval_no_unit", 0, "", 0, 0, "unit", "x") == [("interval_no_unit_rc0_files0", "")]
+    assert spm.judge_counter("grbm", 0, "W No tracing options were enabled", 0, 0, "0") == [
+        ("grbm_unsupported_counter_not_named(rc0,files0)", "spm_options")
+    ]
+    assert spm.judge_counter("grbm", 0, "W GRBM_GUI_ACTIVE is not supported for SPM", 0, 0, "0") == []
+    assert spm.judge_counter("grbm", 134, "", 0, 0, "0") == [("grbm_aborts_rc134", "")]
+    assert spm.judge_counter("sq_waves", 0, "", 3, 9000, "0") == []
+    assert spm.judge_att_other(0, "dispatches=2000 with_spm=8 kernels=8 first_launch_only=1") == [
+        ("spm_att_other_gpu_spm_on_8_of_2000_dispatches", "spm_first_launch_only")
+    ]
+    assert spm.judge_att_other(0, "dispatches=2000 with_spm=2000 kernels=8 first_launch_only=0") == []
+    assert spm.judge_att_other(0, "no_db") == [("spm_att_other_gpu_no_kernel_records(no_db)", "")]
+
+
+def test_351_judge_mode():
+    slow = "RESULT ok=0 unload_ms=10003.2 kernel_saw_flag=0 kernel_timed_out=1"
+    fast = "RESULT ok=1 unload_ms=12.5 kernel_saw_flag=1 kernel_timed_out=0"
+    assert unload.judge_mode("kernel", [slow, fast]) == (
+        10003.2,
+        1,
+        [("kernel_unload_10003.2ms", "module_unload_waits"), ("kernel_flag_missed", "module_unload_waits")],
+    )
+    assert unload.judge_mode("sys", [slow])[2][0][1] is None  # the queue-replacement path must not wait
+    assert unload.judge_mode("none", [fast, fast]) == (12.5, 0, [])
+    assert unload.judge_mode("kernel_copy", [""])[1] == 1  # no RESULT line counts as a miss
+
+
+def test_352_conclude():
+    ok = dict(left=0, kfd=0, fork_step_ok=True)
+    assert ffl.conclude_runs(0, [], [ok, ok], 2).status == "PASS"
+    v = ffl.conclude_runs(0, [], [ok, dict(left=3, kfd=3, fork_step_ok=False)], 2)
+    assert v.status == "FAIL"
+    assert v.findings[0].known == "fork_during_signal_flush"
+    assert ffl.conclude_runs(0, [], [dict(left=0, kfd=0, fork_step_ok=False)], 1).status == "INCONCLUSIVE"
+    assert ffl.conclude_runs(2, [], [], 0).status == "INCONCLUSIVE"
+
+
+def test_303_hung_default_run_is_a_new_failure():
+    lines = [
+        "[1000.1] amdgpu 0000:c4:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:5915)",
+        "[1000.1] amdgpu 0000:c4:00.0:  Process att_sel pid 4242 thread att_sel pid 4242",
+        "[1000.2] amdgpu 0000:c4:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:9 pasid:77)",
+        "[1000.2] amdgpu 0000:c4:00.0:  Process other pid 99 thread other pid 99",
+    ]
+    faults = att303.own_faults(lines, [4242])
+    assert len(faults) == 2
+    assert "pid 4242" in faults[1]
+    assert att303.hung_default_run(0, False, faults) is None
+    v = att303.hung_default_run(137, True, faults)
+    assert v.status == "FAIL"
+    assert v.findings[0].check == "default_run_hung"
+    assert v.findings[0].known is None
+    assert v.evidence["gpu_page_fault_lines"] == 1
+    assert "no GPU page fault" in att303.hung_default_run(137, True, []).findings[0].detail
+
+
+def test_305_wgp_gpus_trace_every_wave_across_simd_selects():
+    assert att305.wgp_plan({"family": "cdna", "gfx": "gfx942", "wave_size": 64, "simd_per_cu": 4}) is None
+    assert att305.wgp_plan({"family": "rdna", "gfx": "gfx1250", "wave_size": 32, "simd_per_cu": 2}) is None
+    assert att305.wgp_plan({"family": "rdna", "gfx": "gfx1151", "wave_size": 32, "simd_per_cu": 2}) == (4, 512)
+    good = [(0, "-", "128")] * 4
+    assert att305.wgp_failures(good, 512) == []
+    assert att305.wgp_failures([(0, "-", "8")] * 4, 512) == ["forced_total_32_of_512"]
+    bad = att305.wgp_failures([(0, "-", "256"), (0, "-", "256"), (0, "-", "0"), (134, "0", "-")], 512)
+    assert bad == ["forced_simd2", "forced_simd3"]
